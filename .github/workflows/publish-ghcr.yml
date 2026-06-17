@@ -2,6 +2,11 @@ name: Publish GHCR images
 
 on:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: GHCR tag for the all image
+        required: true
+        default: latest
   release:
     types: [published]
 
@@ -12,7 +17,7 @@ permissions:
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
-  SANDBOX_VERSION: ${{ github.ref_name }}
+  SANDBOX_VERSION: ${{ github.event.inputs.tag || github.ref_name }}
 
 jobs:
   publish:
@@ -43,6 +48,7 @@ jobs:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           flavor: latest=false
           tags: |
+            type=raw,value=${{ github.event.inputs.tag }},enable=${{ github.event_name == 'workflow_dispatch' && matrix.target == 'all' }}
             type=raw,value=${{ matrix.target }}
             type=ref,event=branch,suffix=-${{ matrix.target }}
             type=ref,event=tag,suffix=-${{ matrix.target }}
