@@ -1,0 +1,37 @@
+.DS_Store
+*.log
+
+# local/generated
+__pycache__/
+.pytest_cache/
+.venv/
+dist/
+build/
+node_modules/
+
+# planning scratch, not project source
+docs/superpowers/
+
+# secrets and local credentials
+.env
+.env.*
+.envrc
+.redInfo
+.codex/
+.agents/
+.token/
+.ssh/
+.aws/
+.azure/
+.gcloud/
+.kube/
+.docker/
+.gnupg/
+.config/gh/
+.npmrc
+.pypirc
+.netrc
+*.pem
+*.key
+*.p12
+*.pfx

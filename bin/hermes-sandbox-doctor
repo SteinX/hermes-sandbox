@@ -1,0 +1,292 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+
+CORE_COMMANDS = [
+    "bash",
+    "git",
+    "curl",
+    "jq",
+    "rg",
+    "fd",
+    "python3",
+    "uv",
+    "pipx",
+    "node",
+    "npm",
+    "pnpm",
+    "yarn",
+    "yq",
+]
+
+SPECIAL_COMMANDS = {"git-lfs": ["git", "lfs", "version"]}
+SEARCH_COMMANDS = ["agent-reach", "bili", "gh", "yt-dlp", "mcporter", "opencli"]
+DOCS_COMMANDS = ["pdftotext", "qpdf", "gs", "pandoc", "libreoffice", "tesseract", "magick", "exiftool", "ffmpeg"]
+DEV_COMMANDS = ["gcc", "g++", "make", "cmake", "ninja", "pkg-config", "gdb", "strace", "sqlite3", "psql", "redis-cli", "docker"]
+
+
+def limit_text(value, limit=4000):
+    if limit is None or not isinstance(value, str):
+        return value
+    return value[:limit]
+
+
+def truncate_result(result, limit=4000):
+    truncated = dict(result)
+    truncated["stdout"] = limit_text(truncated.get("stdout", ""), limit)
+    truncated["stderr"] = limit_text(truncated.get("stderr", ""), limit)
+    return truncated
+
+
+def run(command, timeout=15, output_limit=4000):
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return {
+            "ok": result.returncode == 0,
+            "returncode": result.returncode,
+            "stdout": limit_text(result.stdout.strip(), output_limit),
+            "stderr": limit_text(result.stderr.strip(), output_limit),
+        }
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def command_status(command):
+    path = shutil.which(command)
+    if not path:
+        return {"status": "missing", "path": None}
+    probe = run([command, "--version"], timeout=10)
+    return {
+        "status": "ok" if probe.get("ok") else "present_unverified",
+        "path": path,
+        "version": (probe.get("stdout") or probe.get("stderr") or "").splitlines()[:1],
+    }
+
+
+def special_command_status(command):
+    probe_command = SPECIAL_COMMANDS[command]
+    result = run(probe_command, timeout=10)
+    return {
+        "status": "ok" if result.get("ok") else "missing",
+        "path": shutil.which(probe_command[0]),
+        "version": (result.get("stdout") or result.get("stderr") or "").splitlines()[:1],
+    }
+
+
+def writable_status(path, create=False):
+    p = Path(path).expanduser()
+    temp_path = None
+    if not p.exists():
+        if not create:
+            return {"status": "error", "path": str(p), "error": "path does not exist"}
+        try:
+            p.mkdir(parents=True, exist_ok=True)
+        except Exception as exc:
+            return {"status": "error", "path": str(p), "error": str(exc)}
+    if not p.is_dir():
+        return {"status": "error", "path": str(p), "error": "path is not a directory"}
+    try:
+        with tempfile.NamedTemporaryFile(prefix=".hermes-sandbox-write-test-", dir=p, delete=False) as test_file:
+            temp_path = Path(test_file.name)
+            test_file.write(b"ok")
+        temp_path.unlink()
+        return {"status": "ok", "path": str(p)}
+    except Exception as exc:
+        if temp_path is not None and temp_path.exists():
+            try:
+                temp_path.unlink()
+            except Exception as cleanup_exc:
+                return {"status": "error", "path": str(p), "error": str(cleanup_exc)}
+        return {"status": "error", "path": str(p), "error": str(exc)}
+
+
+def redacted_url(value):
+    try:
+        parsed = urllib.parse.urlsplit(value)
+    except Exception:
+        return "<redacted>"
+    if not parsed.scheme:
+        return "<redacted>"
+    host = parsed.hostname or ""
+    port_value = parsed_port(parsed)
+    if port_value:
+        host = f"{host}:{port_value}"
+    return urllib.parse.urlunsplit((parsed.scheme, host, "", "", ""))
+
+
+def parsed_port(parsed):
+    try:
+        return parsed.port
+    except ValueError:
+        return None
+
+
+def tcp_probe(parsed):
+    host = parsed.hostname
+    if not host:
+        return {"status": "invalid_url"}
+    port_value = parsed_port(parsed)
+    if port_value:
+        port = port_value
+    elif parsed.scheme in {"https", "wss"}:
+        port = 443
+    else:
+        port = 80
+    try:
+        with socket.create_connection((host, port), timeout=10):
+            return {"status": "tcp_reachable"}
+    except Exception as exc:
+        return {"status": "missing_or_unreachable", "error_type": type(exc).__name__}
+
+
+def tcp_url_status(name, env_key):
+    value = os.environ.get(env_key, "").strip()
+    if not value:
+        return {"status": "not_configured", "env": env_key}
+    safe_url = redacted_url(value)
+    try:
+        parsed = urllib.parse.urlsplit(value)
+    except Exception:
+        return {"status": "invalid_url", "env": env_key, "url": safe_url}
+    if parsed.scheme in {"tcp", "ws", "wss"}:
+        status = tcp_probe(parsed)
+        return {"env": env_key, "url": safe_url, **status}
+    try:
+        with urllib.request.urlopen(value, timeout=10) as response:
+            return {"status": "ok", "env": env_key, "url": safe_url, "http_status": response.status}
+    except urllib.error.HTTPError as exc:
+        return {"status": "http_reachable", "env": env_key, "url": safe_url, "http_status": exc.code}
+    except Exception as exc:
+        return {"status": "missing_or_unreachable", "env": env_key, "url": safe_url, "error_type": type(exc).__name__}
+
+
+def external_services_status(mode):
+    services = {
+        "opencli": "OPENCLI_BASE_URL",
+        "browser_cdp": "BROWSER_CDP_URL",
+        "searxng": "SEARXNG_URL",
+        "firecrawl": "FIRECRAWL_API_URL",
+    }
+    if mode == "offline":
+        return {
+            name: {"status": "skipped_offline", "env": env_key}
+            for name, env_key in services.items()
+        }
+    return {name: tcp_url_status(name, env_key) for name, env_key in services.items()}
+
+
+def public_network_check():
+    try:
+        socket.gethostbyname("example.com")
+    except Exception as exc:
+        return {"status": "dns_error", "error": str(exc)}
+    try:
+        with urllib.request.urlopen("https://example.com", timeout=10) as response:
+            return {"status": "ok", "http_status": response.status}
+    except Exception as exc:
+        return {"status": "http_error", "error": str(exc)}
+
+
+def agent_reach_status(mode):
+    if not shutil.which("agent-reach"):
+        return {"installed": False, "doctor": "missing"}
+    if mode == "offline":
+        return {"installed": True, "doctor": "skipped_offline"}
+    result = run(["agent-reach", "doctor", "--json"], timeout=45, output_limit=None)
+    parsed = None
+    if result.get("stdout"):
+        try:
+            parsed = json.loads(result["stdout"])
+        except json.JSONDecodeError:
+            parsed = None
+    return {
+        "installed": True,
+        "doctor": "ok" if result.get("ok") and parsed is not None else "error",
+        "raw": truncate_result(result),
+        "channels": parsed,
+    }
+
+
+def local_health_failures(report):
+    failures = []
+    for name, status in report["commands"].items():
+        if status.get("status") != "ok":
+            failures.append(f"command not healthy: {name} ({status.get('status')})")
+    for name, status in report["paths"].items():
+        if status.get("status") != "ok":
+            failures.append(f"path not writable: {name}")
+    return failures
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--mode", choices=["offline", "online-public", "online-authenticated"], default="offline")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args()
+
+    layers = [part for part in os.environ.get("HERMES_SANDBOX_LAYERS", "unknown").split(",") if part]
+    commands = list(CORE_COMMANDS)
+    if "search" in layers:
+        commands.extend(SEARCH_COMMANDS)
+    if "docs" in layers:
+        commands.extend(DOCS_COMMANDS)
+    if "dev" in layers:
+        commands.extend(DEV_COMMANDS)
+    command_report = {command: command_status(command) for command in sorted(set(commands))}
+    for command in sorted(SPECIAL_COMMANDS):
+        command_report[command] = special_command_status(command)
+
+    report = {
+        "image": os.environ.get("HERMES_SANDBOX_IMAGE", "unknown"),
+        "version": os.environ.get("HERMES_SANDBOX_VERSION", "unknown"),
+        "build_date": os.environ.get("HERMES_SANDBOX_BUILD_DATE", "unknown"),
+        "vcs_ref": os.environ.get("HERMES_SANDBOX_VCS_REF", "unknown"),
+        "layers": layers,
+        "mode": args.mode,
+        "user": os.environ.get("USER", ""),
+        "home": os.environ.get("HOME", ""),
+        "cwd": os.getcwd(),
+        "paths": {
+            "workspace": writable_status("/workspace"),
+            "home_cache": writable_status("~/.cache", create=True),
+        },
+        "commands": command_report,
+        "network": public_network_check() if args.mode != "offline" else {"status": "skipped_offline"},
+        "agent_reach": agent_reach_status(args.mode),
+        "external_services": external_services_status(args.mode),
+    }
+    report["local_health_failures"] = local_health_failures(report)
+
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
+    else:
+        print(f"hermes-sandbox {report['version']} layers={','.join(layers)} mode={args.mode}")
+        for name, status in report["commands"].items():
+            print(f"{name}: {status['status']}")
+        print(f"network: {report['network']['status']}")
+        print(f"agent-reach: {report['agent_reach']['doctor']}")
+
+    if report["local_health_failures"]:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

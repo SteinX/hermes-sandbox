@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+printf 'hermes-sandbox version=%s image=%s layers=%s build_date=%s vcs_ref=%s\n' \
+  "${HERMES_SANDBOX_VERSION:-unknown}" \
+  "${HERMES_SANDBOX_IMAGE:-unknown}" \
+  "${HERMES_SANDBOX_LAYERS:-unknown}" \
+  "${HERMES_SANDBOX_BUILD_DATE:-unknown}" \
+  "${HERMES_SANDBOX_VCS_REF:-unknown}"
+
+printf 'os='
+if [ -r /etc/os-release ]; then
+  # shellcheck source=/dev/null
+  . /etc/os-release
+  printf '%s\n' "${PRETTY_NAME:-unknown}"
+else
+  printf 'unknown\n'
+fi
+
+for cmd in bash python3 uv pipx node npm git curl jq rg; do
+  if command -v "${cmd}" >/dev/null 2>&1; then
+    version="$("${cmd}" --version 2>&1 | head -n 1 || true)"
+    printf '%s=%s\n' "${cmd}" "${version}"
+  else
+    printf '%s=missing\n' "${cmd}"
+  fi
+done
